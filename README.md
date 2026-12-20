@@ -1,45 +1,89 @@
 # Spring Boot Kafka Microservices (Sample / Demo)
 
-> Honest framing: this is a personal starter / sample project for learning and demonstration. It contains no employer code, data, or proprietary logic. Code is being added incrementally; this README describes the intended architecture and patterns.
+> Honest framing: personal sample/demo project by Lohitha Vedururi, written to demonstrate patterns I use in Java backend work. It contains **no employer code, data, or proprietary logic** and is not a production system.
 
-Event-driven microservices sample built around **Java 21 + Spring Boot + Apache Kafka**, showing how I design reliable consumers in production-style systems.
+Event-driven orders service built with **Java 21 + Spring Boot + Apache Kafka**, focused on the parts that matter in real systems: idempotent consumers, dead-letter handling, and cache-aside reads.
 
-## Stack
-- Java 21, Spring Boot, Spring Kafka, Spring Data JPA
-- Apache Kafka (events), PostgreSQL (system of record), Redis (cache / dedupe store)
-- Docker / Docker Compose for local infrastructure
-- JUnit 5, Testcontainers (planned for integration tests)
+## Tech stack
+- Java 21, Spring Boot 3.3, Spring Kafka, Spring Data JPA, Spring Cache
+- Apache Kafka, PostgreSQL, Redis
+- Docker / Docker Compose, Maven
+- JUnit 5 + Mockito (unit tests); Testcontainers dependencies included for integration tests
 
 ## Architecture
 ```
-Producer service --(order-events)--> Kafka --> Consumer service
-                                              |  idempotency check (event_id)
-                                              |  PostgreSQL (processed_events, orders)
-                                              |  Redis cache (read model)
-                                              +-- failures --> retry topic --> DLQ
+POST /api/orders
+      |
+OrderController -> OrderService -> PostgreSQL (orders)
+      |                 |
+      |                 +-> OrderEventProducer --order-events--> Kafka
+      |                                                            |
+      |                                             OrderEventConsumer (idempotent)
+      |                                               |  dedupe by event_id
+      |                                               |  processed_events + orders (one TX)
+      |                                               +-- retry w/ backoff --> order-events-dlq
+GET /api/orders/{id} -> OrderService -> Redis cache-aside -> PostgreSQL
 ```
 
-## Key patterns demonstrated
-- **Idempotent consumers:** every event carries a stable `event_id`; the consumer records processed IDs in PostgreSQL (unique constraint) before/while applying changes, so redeliveries are safe no-ops.
-- **Dead-letter queue (DLQ):** poison messages are retried with backoff, then routed to a DLQ topic with the original payload + error metadata for inspection and replay.
-- **At-least-once delivery:** manual offset commits after successful processing; no exactly-once claims.
-- **Schema discipline:** versioned event payloads, backward-compatible changes only.
-- **Observability:** structured logs with correlation/event IDs, consumer lag and DLQ depth as first-class metrics.
+## Features / patterns demonstrated
+- **Idempotent consumer:** each event has a stable `eventId`; `processed_events` is written in the same DB transaction as the business change, so Kafka redeliveries are safe no-ops (`OrderEventConsumer`, tested in `OrderEventConsumerTest`).
+- **Dead-letter queue:** exponential-backoff retries, then `DeadLetterPublishingRecoverer` routes poison messages to `order-events-dlq` with error headers (`KafkaConfig`).
+- **Manual offset commits:** offsets are acknowledged only after successful processing (at-least-once, no exactly-once claims).
+- **Producer reliability:** `acks=all`, idempotent producer, orderId as message key for per-order ordering (`OrderEventProducer`).
+- **Redis cache-aside:** `@Cacheable` reads with TTLs and JSON serialization (`RedisCacheConfig`, `OrderService`).
+- **Clean layering:** `api` (REST + validation + DTOs) -> `service` -> `repository` / `domain` (JPA entities), `event` (versioned record), `kafka`, `config`.
 
-## How to run (local)
-Prerequisites: JDK 21, Docker.
+## Project structure
+```
+src/main/java/com/lohitha/orders/
+  OrdersApplication.java
+  api/OrderController.java
+  service/OrderService.java
+  kafka/OrderEventProducer.java, OrderEventConsumer.java
+  config/KafkaConfig.java, RedisCacheConfig.java
+  domain/Order.java, ProcessedEvent.java
+  repository/OrderRepository.java, ProcessedEventRepository.java
+  event/OrderCreatedEvent.java
+src/test/java/com/lohitha/orders/  (consumer + service unit tests)
+docker-compose.yml  (Kafka, PostgreSQL, Redis)
+Dockerfile          (multi-stage build)
+```
+
+## How to run
+Prerequisites: JDK 21, Maven, Docker.
 
 ```bash
-docker compose up -d        # Kafka, PostgreSQL, Redis
-./mvnw spring-boot:run      # start the service
+docker compose up -d          # Kafka :9092, PostgreSQL :5432, Redis :6379
+mvn spring-boot:run           # service on http://localhost:8080
 ```
-Then publish a sample event to the `order-events` topic and watch the consumer process it; publish the same event again to see idempotent de-duplication, and a malformed event to see DLQ routing.
+
+Create an order (publishes an `OrderCreatedEvent` to Kafka):
+```bash
+curl -X POST http://localhost:8080/api/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"customerId":"customer-1","amount":49.99}'
+```
+
+Fetch it back (served through the Redis cache after the first read):
+```bash
+curl http://localhost:8080/api/orders/{id}
+curl http://localhost:8080/actuator/health
+```
+
+Run tests:
+```bash
+mvn test
+```
+
+Try the failure paths: publish the same event twice and watch the consumer log a duplicate skip; publish a malformed event and watch it land in `order-events-dlq` after retries.
 
 ## Roadmap
-- [ ] Producer + consumer services with the patterns above
-- [ ] Testcontainers integration tests (Kafka + PostgreSQL)
-- [ ] DLQ replay tooling
-- [ ] CI with GitHub Actions
+- [ ] Transactional outbox for DB + event atomicity
+- [ ] Testcontainers integration tests (Kafka + PostgreSQL + Redis)
+- [ ] DLQ replay endpoint/tooling
+- [ ] GitHub Actions CI
+- [ ] Angular/React front end
 
 ## Author
-Lohitha Vedururi — Java Full Stack Developer. LinkedIn: https://www.linkedin.com/in/lohitha-vedururi-javadeveloper
+Lohitha Vedururi — Java Full Stack Developer (6+ years), Cedar Rapids, Iowa.
+LinkedIn: https://www.linkedin.com/in/lohitha-vedururi-javadeveloper
